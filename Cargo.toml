@@ -1,0 +1,13 @@
+[package]
+name = "browserid-attester"
+version = "0.0.1"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/vthunder/browserid-attester"
+description = "Re-signs BrowserID issuer records in DNSSEC format with ML-DSA-44"
+publish = false
+
+[dependencies]
+dnssec-prover = { git = "https://github.com/vthunder/dnssec-prover", rev = "53d45c1bd43a37a7a25742fd79acf79b15f7ae72", features = ["validation"] }
+ml-dsa = "0.1.2"
+sha2 = "0.10"
