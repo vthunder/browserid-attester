@@ -8,6 +8,11 @@ description = "Re-signs BrowserID issuer records in DNSSEC format with ML-DSA-44
 publish = false
 
 [dependencies]
-dnssec-prover = { git = "https://github.com/vthunder/dnssec-prover", rev = "53d45c1bd43a37a7a25742fd79acf79b15f7ae72", features = ["validation"] }
+dnssec-prover = { git = "https://github.com/vthunder/dnssec-prover", rev = "ebe086ba2727c5e193ec3f09b3d77deecacbf632", features = ["validation"] }
 ml-dsa = "0.1.2"
 sha2 = "0.10"
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros", "time", "sync"] }
+
+[dev-dependencies]
+dnssec-prover = { git = "https://github.com/vthunder/dnssec-prover", rev = "ebe086ba2727c5e193ec3f09b3d77deecacbf632", features = ["validation", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }

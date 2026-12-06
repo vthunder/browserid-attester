@@ -1,6 +1,6 @@
 # browserid-attester
 
-Status: **early scaffold, not deployed.** Only the zone signer exists.
+Status: **early, not deployed.** The signer and the DNS service exist; nothing yet decides what to sign.
 
 The attester is the fallback trust anchor of BrowserID protocol v2. It reads
 a domain's `_browserid` TXT record, checks it, and re-signs it verbatim in
@@ -14,13 +14,14 @@ Spec: browserid-ng `docs/specs/browserid-ng-protocol-v2-patch.md` §3.4.
 
 | Part | State |
 |---|---|
-| Zone signer: root-name zone, algorithm 18, RRSIGs of at most 7 days | done, positive answers only |
-| NSEC denials | not started |
+| Zone signer: root-name zone, algorithm 18, RRSIGs of at most 7 days | done |
+| Denials: an NSEC at the queried name listing no TXT | done |
 | Checker: reads records over TCP from a configured list of network locations | not started |
 | Change handling: key statements, 72-hour denial, 30-day memory, hold list | not started |
 | Public append-only log | not started |
 | Email notices | not started |
-| DNS service over TCP and TLS | not started |
+| DNS service over TCP, answers signed on demand | done; no rate limit or answer cache yet |
+| DNS service over TLS | not started |
 
 ## Build
 

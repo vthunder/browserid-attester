@@ -1,7 +1,7 @@
 //! The attester's zone: a zone at the root name, signed with DNSSEC
 //! algorithm 18 (ML-DSA-44, draft-westerbaan-dnssec-mldsa-04).
 
-use dnssec_prover::rr::{DnsKey, Name, RRSig, Txt, TxtBytes, DS, RR};
+use dnssec_prover::rr::{DnsKey, NSec, NSecTypeMask, Name, RRSig, Txt, TxtBytes, DS, RR};
 use dnssec_prover::ser::write_rr;
 use ml_dsa::{KeyExport, Keypair, MlDsa44, SignatureEncoding, Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -15,6 +15,10 @@ pub const INCEPTION_SKEW: u32 = 3600;
 const TTL: u32 = 300;
 const TYPE_TXT: u16 = 16;
 const TYPE_DNSKEY: u16 = 48;
+const TYPE_RRSIG: u16 = 46;
+const TYPE_NSEC: u16 = 47;
+/// The longest name a denial can be made for: the NSEC's next name adds two bytes.
+pub const MAX_DENIABLE_NAME_LEN: usize = 250;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -24,6 +28,8 @@ pub enum Error {
 	EmptySet,
 	/// The requested lifetime is zero or above [`MAX_SIGNATURE_LIFETIME`].
 	BadLifetime,
+	/// The name is too long to deny.
+	NameTooLong,
 }
 
 /// The attester's signing key.
@@ -62,23 +68,62 @@ impl ZoneKey {
 	///
 	/// `records` is the data of every TXT record at the name, in any order.
 	pub fn sign_txt(&self, owner: &Name, records: &[&[u8]], now: u32, lifetime: u32) -> Result<Vec<u8>, Error> {
+		let mut proof = self.txt_rrset(owner, records, now, lifetime)?;
+		proof.extend(self.dnskey_rrset(now, lifetime)?);
+		Ok(proof)
+	}
+
+	/// Signs a denial for `owner` and returns it as a proof: the NSEC, its
+	/// RRSIG, the DNSKEY and its RRSIG.
+	pub fn sign_denial(&self, owner: &Name, now: u32, lifetime: u32) -> Result<Vec<u8>, Error> {
+		let mut proof = self.denial_rrset(owner, now, lifetime)?;
+		proof.extend(self.dnskey_rrset(now, lifetime)?);
+		Ok(proof)
+	}
+
+	/// The TXT records at `owner` and their RRSIG, in wire format.
+	pub fn txt_rrset(&self, owner: &Name, records: &[&[u8]], now: u32, lifetime: u32) -> Result<Vec<u8>, Error> {
 		if records.is_empty() { return Err(Error::EmptySet); }
-		if lifetime == 0 || lifetime > MAX_SIGNATURE_LIFETIME { return Err(Error::BadLifetime); }
+		check_lifetime(lifetime)?;
 		let mut txts = Vec::with_capacity(records.len());
 		for data in records {
 			let data = TxtBytes::new(data).map_err(|_| Error::RecordTooLong)?;
 			txts.push(RR::Txt(Txt { name: owner.clone(), data }));
 		}
-		let txt_sig = self.sign_rrset(&mut txts, TYPE_TXT, owner, now, lifetime);
-		let mut keys = vec![RR::DnsKey(self.dnskey.clone())];
-		let key_sig = self.sign_rrset(&mut keys, TYPE_DNSKEY, &root(), now, lifetime);
+		let sig = self.sign_rrset(&mut txts, TYPE_TXT, owner, now, lifetime);
+		let mut out = Vec::new();
+		for rr in &txts { write(rr, &mut out); }
+		write_rr(&sig, TTL, &mut out);
+		Ok(out)
+	}
 
-		let mut proof = Vec::new();
-		for rr in &txts { write(rr, &mut proof); }
-		write_rr(&txt_sig, TTL, &mut proof);
-		write_rr(&self.dnskey, TTL, &mut proof);
-		write_rr(&key_sig, TTL, &mut proof);
-		Ok(proof)
+	/// A denial for `owner` and its RRSIG, in wire format: an NSEC at the
+	/// name itself that lists only RRSIG and NSEC. It says the name has no
+	/// TXT record. The next name is the smallest name after the owner, so
+	/// the record says nothing about any other name.
+	pub fn denial_rrset(&self, owner: &Name, now: u32, lifetime: u32) -> Result<Vec<u8>, Error> {
+		check_lifetime(lifetime)?;
+		if owner.as_str().len() > MAX_DENIABLE_NAME_LEN { return Err(Error::NameTooLong); }
+		let mut next_name = b"\0.".to_vec();
+		next_name.extend(owner.as_str().trim_start_matches('.').as_bytes());
+		let nsec = NSec { name: owner.clone(), next_name, types: NSecTypeMask::from_types(&[TYPE_RRSIG, TYPE_NSEC]) };
+		let mut nsecs = vec![RR::NSec(nsec)];
+		let sig = self.sign_rrset(&mut nsecs, TYPE_NSEC, owner, now, lifetime);
+		let mut out = Vec::new();
+		write(&nsecs[0], &mut out);
+		write_rr(&sig, TTL, &mut out);
+		Ok(out)
+	}
+
+	/// The zone's DNSKEY and its RRSIG, in wire format.
+	pub fn dnskey_rrset(&self, now: u32, lifetime: u32) -> Result<Vec<u8>, Error> {
+		check_lifetime(lifetime)?;
+		let mut keys = vec![RR::DnsKey(self.dnskey.clone())];
+		let sig = self.sign_rrset(&mut keys, TYPE_DNSKEY, &root(), now, lifetime);
+		let mut out = Vec::new();
+		write_rr(&self.dnskey, TTL, &mut out);
+		write_rr(&sig, TTL, &mut out);
+		Ok(out)
 	}
 
 	/// RFC 4034 §3.1.8.1: the RRSIG RDATA without the signature, then the
@@ -105,13 +150,18 @@ impl ZoneKey {
 	}
 }
 
+fn check_lifetime(lifetime: u32) -> Result<(), Error> {
+	if lifetime == 0 || lifetime > MAX_SIGNATURE_LIFETIME { Err(Error::BadLifetime) } else { Ok(()) }
+}
+
 fn root() -> Name { Name::try_from(".").expect("root name") }
 
 fn write(rr: &RR, out: &mut Vec<u8>) {
 	match rr {
 		RR::Txt(r) => write_rr(r, TTL, out),
 		RR::DnsKey(r) => write_rr(r, TTL, out),
-		_ => unreachable!("the zone signs only TXT and DNSKEY"),
+		RR::NSec(r) => write_rr(r, TTL, out),
+		_ => unreachable!("the zone signs only TXT, NSEC and DNSKEY"),
 	}
 }
 
@@ -164,6 +214,25 @@ mod tests {
 		assert_eq!(key.sign_txt(&owner(), &[RECORD], NOW, MAX_SIGNATURE_LIFETIME + 1), Err(Error::BadLifetime));
 		assert_eq!(key.sign_txt(&owner(), &[RECORD], NOW, 0), Err(Error::BadLifetime));
 		assert_eq!(key.sign_txt(&owner(), &[], NOW, 3600), Err(Error::EmptySet));
+	}
+
+	#[test]
+	fn denial_proves_no_txt_for_that_name_only() {
+		let key = key();
+		let proof = key.sign_denial(&owner(), NOW, MAX_SIGNATURE_LIFETIME).unwrap();
+		let rrs = parse_rr_stream(&proof).unwrap();
+		let v = verify_rr_stream_with_anchors(&rrs, &[key.anchor()]).expect("valid");
+		assert!(v.nsec_proves_no_data(&owner(), 16));
+		assert!(!v.nsec_proves_no_data(&Name::try_from("_browserid.example.org.").unwrap(), 16));
+		assert!(v.resolve_name(&owner()).is_empty());
+		assert_eq!(v.expires, (NOW + MAX_SIGNATURE_LIFETIME) as u64);
+		// A positive answer is not a denial, and a denial is not valid elsewhere.
+		let pos = key.sign_txt(&owner(), &[RECORD], NOW, 3600).unwrap();
+		let pos = parse_rr_stream(&pos).unwrap();
+		assert!(!verify_rr_stream_with_anchors(&pos, &[key.anchor()]).unwrap().nsec_proves_no_data(&owner(), 16));
+		assert!(verify_rr_stream(&rrs).is_err());
+		let long = Name::try_from(format!("{}.example.", ["a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60)].join("."))).unwrap();
+		assert_eq!(key.sign_denial(&long, NOW, 3600), Err(Error::NameTooLong));
 	}
 
 	#[test]
