@@ -193,7 +193,14 @@ async fn main() {
 		["key"] => env("ATTESTER_KEY_FILE").ok_or("ATTESTER_KEY_FILE is not set".to_string()).and_then(|p| load_key(Path::new(&p))).map(|k| println!("{}", serde_json::to_string_pretty(&key_document(&k)).unwrap())),
 		["serve"] => run_serve().await,
 		["probe"] => run_probe().await,
-		_ => Err("usage: browserid-attester keygen <file> | key | serve | probe".into()),
+		// One image, two roles: the container's command is `run`, and the
+		// deployment picks the role.
+		["run"] => match env_or("ATTESTER_MODE", "serve").as_str() {
+			"serve" => run_serve().await,
+			"probe" => run_probe().await,
+			other => Err(format!("ATTESTER_MODE: expected serve or probe, got {other}")),
+		},
+		_ => Err("usage: browserid-attester keygen <file> | key | serve | probe | run".into()),
 	};
 	if let Err(e) = result {
 		eprintln!("{e}");

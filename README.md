@@ -84,6 +84,7 @@ These are this implementation's readings. They are open to change.
 browserid-attester keygen attester.key   # writes the secret, prints the public key
 browserid-attester serve
 browserid-attester probe                 # a network location for an attester elsewhere
+browserid-attester run                   # serve, or probe when ATTESTER_MODE=probe (the image's command)
 ```
 
 | Variable | Meaning | Default |

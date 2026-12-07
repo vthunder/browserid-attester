@@ -11,4 +11,5 @@ COPY --from=builder /app/target/release/browserid-attester /usr/local/bin/browse
 # DNS over TCP, DNS over TLS, HTTP.
 EXPOSE 53 853 5000
 ENV ATTESTER_DATA=/data
-CMD ["browserid-attester", "serve"]
+# `run` serves, or probes when ATTESTER_MODE=probe.
+CMD ["browserid-attester", "run"]
