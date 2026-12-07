@@ -4,18 +4,24 @@
 //! It answers three things:
 //!
 //! - `TXT` for a name with an attested record: the records and their RRSIG.
-//! - `TXT` for any other name: a signed denial (an empty answer with an
-//!   NSEC in the authority section).
+//! - `TXT` for a name the attester denies: a signed denial (an empty answer
+//!   with an NSEC in the authority section).
 //! - `DNSKEY` for the root name: the zone key and its RRSIG.
 //!
-//! Everything else is refused.
+//! A `TXT` question the attester cannot answer either way right now gets
+//! SERVFAIL, which a verifier must not read as a denial. Everything else is
+//! refused.
 
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dnssec_prover::rr::Name;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use crate::zone::{ZoneKey, MAX_DENIABLE_NAME_LEN, MAX_SIGNATURE_LIFETIME};
 
@@ -23,17 +29,40 @@ const TYPE_TXT: u16 = 16;
 const TYPE_DNSKEY: u16 = 48;
 const CLASS_IN: u16 = 1;
 const RCODE_FORMERR: u16 = 1;
+const RCODE_SERVFAIL: u16 = 2;
 const RCODE_REFUSED: u16 = 5;
+/// Connections served at once.
+const MAX_CONNECTIONS: usize = 1024;
+/// Queries one address may send per second, and in a burst.
+const QUERIES_PER_SECOND: f64 = 10.0;
+const QUERY_BURST: f64 = 40.0;
 /// How long a connection may sit idle between queries.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Queries are small; anything larger is not one of ours.
 const MAX_QUERY_LEN: usize = 512;
 
+/// What the attester has to say about a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+	/// The TXT records attested at the name.
+	Records(Vec<Vec<u8>>),
+	/// The name has no record.
+	Denied,
+	/// Neither can be said right now.
+	Unavailable,
+}
+
 /// What the attester currently vouches for.
 pub trait Records: Send + Sync + 'static {
-	/// Every TXT record attested at `name` (lowercase, with a trailing
-	/// dot), or `None` when the name is denied.
-	fn txt(&self, name: &str) -> Option<Vec<Vec<u8>>>;
+	/// The answer for `name` (lowercase, with a trailing dot). May run a
+	/// check of the domain before answering.
+	fn txt<'a>(&'a self, name: &'a str) -> Pin<Box<dyn Future<Output = Found> + Send + 'a>>;
+}
+
+/// The name of a query that needs [`Records::txt`] before it can be answered.
+pub fn txt_question(msg: &[u8]) -> Option<String> {
+	let q = parse_query(msg)?;
+	(q.qclass == CLASS_IN && q.qtype == TYPE_TXT && q.name != ".").then_some(q.name)
 }
 
 /// A parsed query: the id, the RD flag, and the one question.
@@ -104,8 +133,9 @@ fn error(id: u16, rcode: u16) -> Vec<u8> {
 	out
 }
 
-/// Answers one query message. Pure: no I/O.
-pub fn answer(key: &ZoneKey, records: &dyn Records, msg: &[u8], now: u32) -> Vec<u8> {
+/// Answers one query message. Pure: no I/O. `found` is what
+/// [`Records::txt`] said for the name in [`txt_question`], if there is one.
+pub fn answer(key: &ZoneKey, found: Option<&Found>, msg: &[u8], now: u32) -> Vec<u8> {
 	let Some(q) = parse_query(msg) else {
 		let id = if msg.len() >= 2 { u16::from_be_bytes([msg[0], msg[1]]) } else { 0 };
 		return error(id, RCODE_FORMERR);
@@ -119,19 +149,22 @@ pub fn answer(key: &ZoneKey, records: &dyn Records, msg: &[u8], now: u32) -> Vec
 			Ok(rrs) => response(&q, 0, &rrs, 2, &[], 0),
 			Err(_) => refused(),
 		},
-		TYPE_TXT if q.name != "." => {
-			if let Some(txts) = records.txt(&q.name) {
+		TYPE_TXT if q.name != "." => match found {
+			Some(Found::Records(txts)) => {
 				let refs: Vec<&[u8]> = txts.iter().map(|t| t.as_slice()).collect();
-				if let Ok(rrs) = key.txt_rrset(&name, &refs, now, lifetime) {
-					return response(&q, 0, &rrs, txts.len() as u16 + 1, &[], 0);
+				match key.txt_rrset(&name, &refs, now, lifetime) {
+					Ok(rrs) => response(&q, 0, &rrs, txts.len() as u16 + 1, &[], 0),
+					Err(_) => response(&q, RCODE_SERVFAIL, &[], 0, &[], 0),
 				}
-				return refused();
-			}
-			if q.name.len() > MAX_DENIABLE_NAME_LEN { return refused(); }
-			match key.denial_rrset(&name, now, lifetime) {
-				Ok(rrs) => response(&q, 0, &[], 0, &rrs, 2),
-				Err(_) => refused(),
-			}
+			},
+			Some(Found::Denied) => {
+				if q.name.len() > MAX_DENIABLE_NAME_LEN { return refused(); }
+				match key.denial_rrset(&name, now, lifetime) {
+					Ok(rrs) => response(&q, 0, &[], 0, &rrs, 2),
+					Err(_) => refused(),
+				}
+			},
+			Some(Found::Unavailable) | None => response(&q, RCODE_SERVFAIL, &[], 0, &[], 0),
 		},
 		_ => refused(),
 	}
@@ -141,7 +174,28 @@ fn unix_now() -> u32 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
 }
 
-async fn serve_connection(mut stream: TcpStream, key: Arc<ZoneKey>, records: Arc<dyn Records>) {
+/// A token bucket per client address.
+#[derive(Default)]
+struct Limiter(Mutex<HashMap<IpAddr, (f64, Instant)>>);
+
+impl Limiter {
+	fn allow(&self, ip: IpAddr) -> bool {
+		let mut m = self.0.lock().unwrap();
+		let now = Instant::now();
+		// Forget addresses whose bucket has refilled.
+		if m.len() > 10_000 { m.retain(|_, (_, t)| now.duration_since(*t).as_secs_f64() * QUERIES_PER_SECOND < QUERY_BURST); }
+		let (tokens, last) = m.entry(ip).or_insert((QUERY_BURST, now));
+		*tokens = (*tokens + now.duration_since(*last).as_secs_f64() * QUERIES_PER_SECOND).min(QUERY_BURST);
+		*last = now;
+		if *tokens < 1.0 { return false; }
+		*tokens -= 1.0;
+		true
+	}
+}
+
+/// Serves one connection, plain TCP or TLS, until it closes or idles out.
+pub async fn serve_connection<S>(mut stream: S, peer: IpAddr, key: Arc<ZoneKey>, records: Arc<dyn Records>, limiter: Arc<Limits>)
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
 	loop {
 		let mut len = [0u8; 2];
 		match tokio::time::timeout(IDLE_TIMEOUT, stream.read_exact(&mut len)).await {
@@ -155,10 +209,14 @@ async fn serve_connection(mut stream: TcpStream, key: Arc<ZoneKey>, records: Arc
 			Ok(Ok(_)) => {},
 			_ => return,
 		}
+		if !limiter.queries.allow(peer) { return; }
+		let found = match txt_question(&msg) {
+			Some(name) => Some(records.txt(&name).await),
+			None => None,
+		};
 		let key = key.clone();
-		let records = records.clone();
 		// Signing is CPU work; keep it off the I/O threads.
-		let Ok(resp) = tokio::task::spawn_blocking(move || answer(&key, &*records, &msg, unix_now())).await else { return };
+		let Ok(resp) = tokio::task::spawn_blocking(move || answer(&key, found.as_ref(), &msg, unix_now())).await else { return };
 		let mut framed = Vec::with_capacity(resp.len() + 2);
 		framed.extend((resp.len() as u16).to_be_bytes());
 		framed.extend(resp);
@@ -166,11 +224,32 @@ async fn serve_connection(mut stream: TcpStream, key: Arc<ZoneKey>, records: Arc
 	}
 }
 
-/// Accepts connections until the listener fails.
-pub async fn serve(listener: TcpListener, key: Arc<ZoneKey>, records: Arc<dyn Records>) -> std::io::Result<()> {
+/// The limits shared by every listener of one attester.
+pub struct Limits {
+	queries: Limiter,
+	connections: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Limits {
+	fn default() -> Self { Limits { queries: Limiter::default(), connections: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)) } }
+}
+
+impl Limits {
+	/// A slot for one more connection, or `None` when the server is full.
+	pub fn connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> { self.connections.clone().try_acquire_owned().ok() }
+}
+
+/// Accepts plain-TCP connections until the listener fails.
+pub async fn serve(listener: TcpListener, key: Arc<ZoneKey>, records: Arc<dyn Records>, limits: Arc<Limits>) -> std::io::Result<()> {
 	loop {
-		let (stream, _) = listener.accept().await?;
-		tokio::spawn(serve_connection(stream, key.clone(), records.clone()));
+		let (stream, peer) = listener.accept().await?;
+		// A full server drops the connection; the client retries.
+		let Some(slot) = limits.connection() else { continue };
+		let (key, records, limits) = (key.clone(), records.clone(), limits.clone());
+		tokio::spawn(async move {
+			serve_connection(stream, peer.ip(), key, records, limits).await;
+			drop(slot);
+		});
 	}
 }
 
@@ -184,22 +263,32 @@ mod tests {
 
 	const RECORD: &[u8] = b"v=browserid2; key=sha256:UGXzZAaZixx-5UdVLgh5xMT8hR-p7FOXYESTi-4k6UQ";
 
-	struct Fixed(HashMap<String, Vec<Vec<u8>>>);
+	struct Fixed(HashMap<String, Found>);
+	impl Fixed {
+		fn get(&self, name: &str) -> Found { self.0.get(name).cloned().unwrap_or(Found::Denied) }
+	}
 	impl Records for Fixed {
-		fn txt(&self, name: &str) -> Option<Vec<Vec<u8>>> { self.0.get(name).cloned() }
+		fn txt<'a>(&'a self, name: &'a str) -> Pin<Box<dyn Future<Output = Found> + Send + 'a>> { Box::pin(async move { self.get(name) }) }
 	}
 
-	fn fixture() -> (Arc<ZoneKey>, Arc<dyn Records>) {
+	fn fixture() -> (Arc<ZoneKey>, Arc<Fixed>) {
 		let mut m = HashMap::new();
-		m.insert("_browserid.example.com.".to_string(), vec![RECORD.to_vec()]);
+		m.insert("_browserid.example.com.".to_string(), Found::Records(vec![RECORD.to_vec()]));
+		m.insert("_browserid.unsure.example.".to_string(), Found::Unavailable);
 		(Arc::new(ZoneKey::from_seed(&[9u8; 32])), Arc::new(Fixed(m)))
+	}
+
+	/// What the server does with one message, without the socket.
+	fn reply(key: &ZoneKey, records: &Fixed, msg: &[u8], now: u32) -> Vec<u8> {
+		let found = txt_question(msg).map(|n| records.get(&n));
+		answer(key, found.as_ref(), msg, now)
 	}
 
 	async fn start() -> (std::net::SocketAddr, Arc<ZoneKey>) {
 		let (key, records) = fixture();
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		tokio::spawn(serve(listener, key.clone(), records));
+		tokio::spawn(serve(listener, key.clone(), records, Arc::new(Limits::default())));
 		(addr, key)
 	}
 
@@ -245,7 +334,7 @@ mod tests {
 	#[test]
 	fn answers_only_what_it_serves() {
 		let (key, records) = fixture();
-		let ask = |name: &str, ty: u16| answer(&key, &*records, &query(name, ty), 1_800_000_000);
+		let ask = |name: &str, ty: u16| reply(&key, &records, &query(name, ty), 1_800_000_000);
 		assert_eq!((rcode(&ask("_browserid.example.com.", 16)), counts(&ask("_browserid.example.com.", 16))), (0, (2, 0)));
 		assert_eq!((rcode(&ask("_browserid.other.example.", 16)), counts(&ask("_browserid.other.example.", 16))), (0, (0, 2)));
 		assert_eq!((rcode(&ask(".", 48)), counts(&ask(".", 48))), (0, (2, 0)));
@@ -253,6 +342,24 @@ mod tests {
 		assert_eq!(rcode(&ask("_browserid.example.com.", 1)), 5);
 		assert_eq!(rcode(&ask("example.com.", 48)), 5);
 		assert_eq!(rcode(&ask(".", 16)), 5);
+		// "Cannot say" is a server failure, with nothing signed.
+		assert_eq!((rcode(&ask("_browserid.unsure.example.", 16)), counts(&ask("_browserid.unsure.example.", 16))), (2, (0, 0)));
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_proof_builder_gets_no_proof_when_the_attester_cannot_say() {
+		let (addr, _) = start().await;
+		let name = Name::try_from("_browserid.unsure.example.").unwrap();
+		assert!(build_txt_proof_async(addr, &name).await.is_err());
+	}
+
+	#[test]
+	fn a_client_is_cut_off_after_a_burst() {
+		let l = Limiter::default();
+		let ip: IpAddr = "192.0.2.1".parse().unwrap();
+		assert!((0..QUERY_BURST as usize).all(|_| l.allow(ip)));
+		assert!(!l.allow(ip));
+		assert!(l.allow("192.0.2.2".parse().unwrap()));
 	}
 
 	#[test]
@@ -260,18 +367,18 @@ mod tests {
 		let (key, records) = fixture();
 		let good = query("_browserid.example.com.", 16);
 		for bad in [&good[..5], &good[..14], &[][..]] {
-			assert_eq!(rcode(&answer(&key, &*records, bad, 0)), 1);
+			assert_eq!(rcode(&reply(&key, &records, bad, 0)), 1);
 		}
 		// A response is not a query.
 		let mut resp = good.clone();
 		resp[2] |= 0x80;
-		assert_eq!(rcode(&answer(&key, &*records, &resp, 0)), 1);
+		assert_eq!(rcode(&reply(&key, &records, &resp, 0)), 1);
 		// Every truncation and every single-byte change is handled.
 		for i in 0..good.len() {
-			let _ = answer(&key, &*records, &good[..i], 0);
+			let _ = reply(&key, &records, &good[..i], 0);
 			let mut m = good.clone();
 			m[i] ^= 0xff;
-			let _ = answer(&key, &*records, &m, 0);
+			let _ = reply(&key, &records, &m, 0);
 		}
 	}
 }
