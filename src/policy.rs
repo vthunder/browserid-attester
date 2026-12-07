@@ -227,7 +227,17 @@ pub fn step(issuer: &str, mut d: Domain, seen: Seen, now: i64, rules: &Rules, ap
 			sign(&mut d, &mut events, prev.since, why, Some(prev));
 		},
 		Some(prev) => {
-			let previous_keys: Vec<IssuerKey> = prev.known_keys.iter().filter_map(|k| IssuerKey::parse(k)).collect();
+			// The keys a statement may be signed by: those the previous record
+			// vouched for. A typed key is one of them if its hash is in that
+			// record, whether it was read then or is served now. (The support
+			// document may have been unreadable when the record was first
+			// signed; the hash is what DNS vouched for.)
+			let mut previous_keys: Vec<IssuerKey> = prev.known_keys.iter().filter_map(|k| IssuerKey::parse(k)).collect();
+			for k in &known_keys {
+				if prev.keys.contains(&k.hash()) && !previous_keys.iter().any(|p| p.typed() == k.typed()) {
+					previous_keys.push(k.clone());
+				}
+			}
 			let stated = statement
 				.as_deref()
 				.is_some_and(|s| verify_key_statement(s, issuer, &previous_keys, &record, prev.since, now).is_ok());
@@ -435,6 +445,22 @@ mod tests {
 			let s = step(&f.issuer, d.clone(), change(st), t + 5, &Rules::default(), None);
 			assert!(s.domain.attested.is_none() && s.domain.pending.is_some());
 		}
+		// The previous record was signed when the support document could not
+		// be read, so no typed key was stored. The old key is served now and
+		// its hash is in the previous record: the statement still counts.
+		let mut unread = d.clone();
+		unread.attested.as_mut().unwrap().known_keys.clear();
+		let s = step(&f.issuer, unread.clone(), change(Some(f.statement.clone())), t + 5, &Rules::default(), None);
+		assert!(matches!(s.events[..], [Event::Signed { why: Why::KeyStatement, .. }]), "{:?}", s.events);
+		// Not when the document serves only the new key: nothing ties the
+		// signer to the previous record.
+		let only_new = Seen::Record {
+			text: f.new_record.clone(), record: Record::parse(&f.new_record).unwrap(), signed: false,
+			known_keys: vec![new.clone()], contact: None, statement: Some(f.statement.clone()),
+		};
+		let s = step(&f.issuer, unread, only_new, t + 5, &Rules::default(), None);
+		assert!(matches!(s.events[..], [Event::Denied { why: DeniedWhy::KeyChange }, Event::PendingChange { .. }]), "{:?}", s.events);
+
 		// A statement older than the key set it would replace is a replay.
 		let mut later = d.clone();
 		later.attested.as_mut().unwrap().since = t + 1;
