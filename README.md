@@ -1,7 +1,7 @@
 # browserid-attester
 
 Status: **deployed for testing** at `attester.browserid.me`: DNS over TCP on
-port 5300, DNS over TLS on port 853, key and log at
+port 5300, key and log at
 `https://attester.browserid.me/key` and `/log`. Two network locations, both
 with one provider. No notices are sent yet.
 
@@ -15,7 +15,7 @@ Spec: browserid-ng `docs/specs/browserid-ng-protocol-v2-patch.md` §3.4.
 
 ## What a query gets
 
-Ask it `TXT _browserid.<domain>.` over TCP or TLS, like any DNS server. The
+Ask it `TXT _browserid.<domain>.` over TCP, like any DNS server (TLS is optional and off in the deployment). The
 zone is the root name; `DNSKEY .` returns the key.
 
 | The attester's view of the domain | Answer |
