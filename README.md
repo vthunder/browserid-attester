@@ -1,6 +1,9 @@
 # browserid-attester
 
-Status: **built, not deployed.** No attester runs yet and no key is published.
+Status: **deployed for testing** at `attester.browserid.me`: DNS over TCP on
+port 5300, DNS over TLS on port 853, key and log at
+`https://attester.browserid.me/key` and `/log`. Two network locations, both
+with one provider. No notices are sent yet.
 
 The attester is the fallback trust anchor of BrowserID protocol v2. It reads
 a domain's `_browserid` TXT record, checks it, and re-signs it verbatim in
