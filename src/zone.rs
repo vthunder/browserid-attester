@@ -63,6 +63,17 @@ impl ZoneKey {
 		DS { name: root(), key_tag: k.key_tag(), alg: ALGORITHM, digest_type: 2, digest: h.finalize().to_vec() }
 	}
 
+	/// The raw ML-DSA-44 public key.
+	pub fn public_key(&self) -> &[u8] { &self.dnskey.pubkey }
+
+	/// Signs something that is not DNS data. `context` is the ML-DSA context
+	/// string; DNSSEC signatures use the empty one, so a signature made here
+	/// can never pass as an RRSIG, nor the reverse.
+	pub fn sign_other(&self, context: &'static [u8], message: &[u8]) -> Vec<u8> {
+		assert!(!context.is_empty() && context.len() <= 255);
+		self.sk.expanded_key().sign_deterministic(message, context).expect("context is at most 255 bytes").to_bytes().to_vec()
+	}
+
 	/// Signs the TXT RRset at `owner`, verbatim, and returns an RFC 9102
 	/// proof: the records, their RRSIG, the DNSKEY and its RRSIG.
 	///
