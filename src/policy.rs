@@ -119,7 +119,7 @@ pub enum Why {
 
 /// Something that goes in the public log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "kebab-case")]
+#[serde(tag = "event", rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum Event {
 	/// A record is now signed.
 	Signed { record: String, keys: Vec<String>, signed_zone: bool, why: Why },
