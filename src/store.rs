@@ -94,6 +94,10 @@ impl Store {
 			}
 		}
 		let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
+		// One writer: a second process appending would fork the chain.
+		if log.try_lock().is_err() {
+			return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the log is in use by another attester process"));
+		}
 		let state_path = dir.join("state.json");
 		let domains = if state_path.exists() {
 			serde_json::from_slice(&std::fs::read(&state_path)?).map_err(|e| bad(format!("state.json: {e}")))?
@@ -128,6 +132,18 @@ impl Store {
 		// memory and written with the next real change or by `flush`.
 		if changed || !events.is_empty() { self.flush()?; }
 		Ok(())
+	}
+
+	/// Removes everything remembered for `domain`, with a log entry naming
+	/// the key set it was last signed for. An operator's act: the next
+	/// record seen for the domain is a first record. `None` if nothing was
+	/// remembered.
+	pub fn forget(&mut self, domain: &str, now: i64) -> std::io::Result<Option<Domain>> {
+		let Some(kept) = self.domains.get(domain).cloned() else { return Ok(None) };
+		let d = kept.domain;
+		let keys = d.attested.as_ref().or(d.previous.as_ref().map(|p| &p.attested)).map(|a| a.keys.clone()).unwrap_or_default();
+		self.commit(domain, Kept::default(), &[Event::Forgotten { keys }], &serde_json::json!({"operator": true}), now)?;
+		Ok(Some(d))
 	}
 
 	/// Writes the state file, replacing it whole.
@@ -205,6 +221,43 @@ mod tests {
 		assert!(Store::open(&dir).is_err());
 		std::fs::write(&path, text.lines().skip(1).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
 		assert!(Store::open(&dir).is_err());
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn forgetting_a_domain_is_logged_and_leaves_nothing() {
+		use crate::policy::{step, Pending, Previous, Rules, Seen};
+		use crate::record::Record;
+		let dir = tmp("forget");
+		let mut s = Store::open(&dir).unwrap();
+		// A second writer is refused while this one holds the log.
+		assert!(Store::open(&dir).is_err());
+		assert_eq!(s.forget("example.com", 5).unwrap(), None);
+		assert_eq!(s.size, 0);
+
+		// Denied for a key change: the old key set is remembered, the new one waits.
+		let old = kept("r1", 10).domain.attested.unwrap();
+		let held = Domain {
+			attested: None,
+			previous: Some(Previous { attested: old, until: 20 }),
+			pending: Some(Pending { record: "r2".into(), keys: vec!["sha256:y".into()], first_seen: 20, held: false }),
+		};
+		s.commit("example.com", Kept { domain: held.clone(), checked: 20 }, &[Event::Denied { why: DeniedWhy::KeyChange }], &serde_json::Value::Null, 20).unwrap();
+		assert_eq!(s.forget("example.com", 30).unwrap(), Some(held));
+		assert!(s.get("example.com").is_none());
+		drop(s);
+
+		let s = Store::open(&dir).unwrap();
+		assert!(s.get("example.com").is_none());
+		let last: Entry = serde_json::from_str(&s.read_log(1, 1).unwrap()[0]).unwrap();
+		assert_eq!(last.event, Event::Forgotten { keys: vec!["sha256:x".into()] });
+		assert!(s.read_log(1, 1).unwrap()[0].contains(r#""event":"forgotten""#));
+
+		// With nothing remembered, the new key set is signed at once.
+		let text = "v=browserid2; key=sha256:oDwfelOWW86jkWrTqzTfT4CGX7oPlE4Iq5NGvKEhu2g";
+		let seen = Seen::Record { text: text.into(), record: Record::parse(text).unwrap(), signed: false, known_keys: vec![], contact: None, statement: None };
+		let next = step("example.com", Domain::default(), seen, 40, &Rules::default(), None);
+		assert!(matches!(next.events[..], [Event::Signed { why: Why::First, .. }]));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 

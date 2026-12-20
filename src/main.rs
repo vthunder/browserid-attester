@@ -1,5 +1,6 @@
 //! `browserid-attester keygen <file>` makes a key; `serve` runs the
-//! attester; `probe` runs a remote network location for one. Configuration
+//! attester; `probe` runs a remote network location for one; `forget
+//! <domain>` drops what a stopped attester remembers for a domain. Configuration
 //! is by environment variable: see the README.
 
 use std::net::{IpAddr, SocketAddr};
@@ -159,6 +160,28 @@ async fn run_serve() -> Res<()> {
 	result
 }
 
+/// Drops what is remembered for a domain. The attester must be stopped:
+/// the log has one writer.
+fn forget(domain: &str) -> Res<()> {
+	let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+	let data = PathBuf::from(env_or("ATTESTER_DATA", "data"));
+	let mut store = Store::open(&data).map_err(|e| match e.kind() {
+		std::io::ErrorKind::WouldBlock => format!("{}: {e}. Stop the attester, run this, and start it again", data.display()),
+		_ => format!("{}: {e}", data.display()),
+	})?;
+	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+	match store.forget(&domain, now).map_err(|e| format!("log write: {e}"))? {
+		None => Err(format!("nothing is remembered for {domain}")),
+		Some(d) => {
+			let keys = |a: &browserid_attester::policy::Attested| a.keys.join(", ");
+			if let Some(a) = d.attested.as_ref().or(d.previous.as_ref().map(|p| &p.attested)) { println!("forgotten: {}", keys(a)); }
+			if let Some(p) = &d.pending { println!("was waiting: {}", p.keys.join(", ")); }
+			println!("{domain}: the next record seen is signed as a first record");
+			Ok(())
+		},
+	}
+}
+
 async fn run_probe() -> Res<()> {
 	let token = env("ATTESTER_PROBE_TOKEN").ok_or("ATTESTER_PROBE_TOKEN is not set")?;
 	if token.len() < 32 { return Err("ATTESTER_PROBE_TOKEN must be at least 32 characters".into()); }
@@ -192,6 +215,7 @@ async fn main() {
 		["keygen", path] => keygen(Path::new(path)),
 		["key"] => env("ATTESTER_KEY_FILE").ok_or("ATTESTER_KEY_FILE is not set".to_string()).and_then(|p| load_key(Path::new(&p))).map(|k| println!("{}", serde_json::to_string_pretty(&key_document(&k)).unwrap())),
 		["serve"] => run_serve().await,
+		["forget", domain] => forget(domain),
 		["probe"] => run_probe().await,
 		// One image, two roles: the container's command is `run`, and the
 		// deployment picks the role.
@@ -200,7 +224,7 @@ async fn main() {
 			"probe" => run_probe().await,
 			other => Err(format!("ATTESTER_MODE: expected serve or probe, got {other}")),
 		},
-		_ => Err("usage: browserid-attester keygen <file> | key | serve | probe | run".into()),
+		_ => Err("usage: browserid-attester keygen <file> | key | serve | probe | run | forget <domain>".into()),
 	};
 	if let Err(e) = result {
 		eprintln!("{e}");

@@ -55,6 +55,13 @@ SERVFAIL.
 | A record within those 30 days | The same keys: signed at once. Other keys: a change, as above |
 | Any record, for a domain on the hold list | Signed only if an operator approved that key set |
 
+An operator can end a wait: `browserid-attester forget <domain>` removes
+everything remembered for the domain, so the record it publishes now is a
+first record. The log gets a `forgotten` entry naming the keys dropped. Run
+it with the attester stopped; the log has one writer and the command refuses
+otherwise. Nobody is emailed. It is for a domain whose owner you know, such
+as your own: it removes the protection the wait gives.
+
 Every signed record, denial of a known domain, and pending change goes to
 the public log first, with what each location saw. The contact address of
 the *previous* record gets an email.
@@ -88,6 +95,7 @@ browserid-attester keygen attester.key   # writes the secret, prints the public 
 browserid-attester serve
 browserid-attester probe                 # a network location for an attester elsewhere
 browserid-attester run                   # serve, or probe when ATTESTER_MODE=probe (the image's command)
+browserid-attester forget example.com    # with the attester stopped: drop what is remembered for a domain
 ```
 
 | Variable | Meaning | Default |

@@ -129,6 +129,10 @@ pub enum Event {
 	PendingChange { record: String, keys: Vec<String>, effective: Option<i64> },
 	/// A pending change went away.
 	ChangeCancelled,
+	/// An operator removed everything remembered for the domain: `keys` is
+	/// the key set it was last signed for. The next record seen is a first
+	/// record.
+	Forgotten { keys: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

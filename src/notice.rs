@@ -52,6 +52,7 @@ fn line(e: &Event) -> String {
 			format!("A record with different keys is published:\n\n    {record}\n\n{when} Publishing the previous record again cancels the change.")
 		},
 		Event::ChangeCancelled => "The pending key change was cancelled: the changed record is no longer published.".to_string(),
+		Event::Forgotten { .. } => "The attester's operator removed what it remembered for the domain: the next record it sees is signed as a first record.".to_string(),
 	}
 }
 

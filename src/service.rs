@@ -462,9 +462,16 @@ mod tests {
 		let r = rig("restart");
 		r.set("example.com", &[REC]);
 		r.ask("example.com").await;
-		let store = Store::open(&r.dir).unwrap();
+		// The log has one writer, so the running attester's is refused to a
+		// second; what it wrote is read from a copy.
+		assert!(Store::open(&r.dir).is_err());
+		let copy = r.dir.with_extension("copy");
+		std::fs::create_dir_all(&copy).unwrap();
+		for f in ["log.jsonl", "state.json"] { std::fs::copy(r.dir.join(f), copy.join(f)).unwrap(); }
+		let store = Store::open(&copy).unwrap();
 		let a = store.get("example.com").unwrap().domain.attested.clone().unwrap();
 		assert_eq!((a.record.as_str(), a.since), (REC, 1_800_000_000));
+		std::fs::remove_dir_all(&copy).unwrap();
 		let _ = (DeniedWhy::Removed, Why::First);
 	}
 }
